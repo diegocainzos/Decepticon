@@ -290,6 +290,8 @@ remain available through `/blue incidents` and the monitor's APIs.
 | `/quit`, `/exit` | Exit the chat; services stay running |
 
 `/model` displays a catalog, not a claim that all providers are authenticated.
+With `OPENROUTER_API_KEY` configured, its OpenRouter entries come from OpenRouter's
+public model listing (tool-capable text models), falling back to the built-in list.
 The footer shows a session override when present; automatic routing is labeled as
 such, rather than guessing which model will serve the next request.
 

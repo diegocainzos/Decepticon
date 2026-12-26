@@ -3,6 +3,7 @@
  *
  * Usage:
  *   /model              List locally configured routes registered on LiteLLM
+ *                       (OpenRouter entries come from its live model listing)
  *   /model <id>         Set the override (e.g. /model groq/llama-3.3-70b-versatile)
  *   /model clear        Drop the override and resume the credentials-priority chain
  *
@@ -16,7 +17,7 @@
 import type { Command } from "./types.js";
 import { setModelOverride, getModelOverride } from "./modelOverride.js";
 import { CURRENT_PROD_MODELS } from "./currentProdModels.js";
-import { configuredModelGroups, modelEnvironment } from "./modelAvailability.js";
+import { configuredModelGroups, isConfiguredModel, modelEnvironment } from "./modelAvailability.js";
 
 async function registeredModels(env: ReturnType<typeof modelEnvironment>): Promise<Set<string>> {
   const key = env.LITELLM_MASTER_KEY?.trim();
@@ -42,6 +43,36 @@ function lookupError(error: unknown): string {
   if (error instanceof Error && /^LiteLLM route lookup returned HTTP \d{3}$/.test(error.message)) return error.message;
   if (error instanceof Error && error.message === "LiteLLM route lookup returned an invalid model list") return error.message;
   return "network or timeout error";
+}
+
+// Last successful listing; backs the synchronous complete().
+let openRouterCache: string[] = [];
+
+// The proxy routes any OpenRouter model through its `openrouter/*` wildcard, so
+// OpenRouter itself is the source of truth for what exists. The listing is
+// public: no key or session data is sent. Agents always call tools, so keep
+// text-output models that support them; `:batch` ids only serve the batch API.
+async function openRouterModels(
+  env: ReturnType<typeof modelEnvironment>,
+  registered: Set<string>,
+): Promise<{ ids: string[]; failed: boolean }> {
+  openRouterCache = [];
+  if (!registered.has("openrouter/*") || !isConfiguredModel("openrouter/*", env)) return { ids: [], failed: false };
+  try {
+    const response = await fetch("https://openrouter.ai/api/v1/models", { signal: AbortSignal.timeout(5_000) });
+    if (!response.ok) return { ids: [], failed: true };
+    const body = (await response.json()) as {
+      data: { id: string; architecture?: { output_modalities?: string[] }; supported_parameters?: string[] }[];
+    };
+    openRouterCache = body.data
+      .filter((m) => m.architecture?.output_modalities?.join() === "text"
+        && m.supported_parameters?.includes("tools") && !m.id.endsWith(":batch"))
+      .map((m) => `openrouter/${m.id}`)
+      .sort();
+    return { ids: openRouterCache, failed: !openRouterCache.length };
+  } catch {
+    return { ids: [], failed: true };
+  }
 }
 
 let commandEpoch = 0;
@@ -210,7 +241,11 @@ const model: Command = {
   name: "model",
   description: "Show or change the LLM model for this session",
   argumentHint: "[<model-id> | clear]",
-  complete: (args) => ["clear", ...Object.values(configuredModelGroups(SUPPORTED_MODELS, modelEnvironment())).flat()].filter((id) => id.startsWith(args)),
+  complete: (args) => [...new Set([
+    "clear",
+    ...Object.values(configuredModelGroups(SUPPORTED_MODELS, modelEnvironment())).flat(),
+    ...openRouterCache,
+  ])].filter((id) => id.startsWith(args)),
   async execute(args, ctx) {
     const epoch = ++commandEpoch;
     const arg = args.trim();
@@ -224,17 +259,24 @@ const model: Command = {
         if (epoch === commandEpoch) ctx.addSystemEvent(`Unable to check registered LiteLLM routes: ${lookupError(error)}. Current model is unchanged.`);
         return;
       }
+      const openRouter = await openRouterModels(env, registered);
       if (epoch !== commandEpoch) return;
+      const live = new Set(openRouter.ids);
       const groups = configuredModelGroups(SUPPORTED_MODELS, env);
       for (const [group, ids] of Object.entries(groups)) {
-        const matches = ids.filter((id) => registered.has(id));
+        // A live listing replaces the built-in OpenRouter entries, which go
+        // stale; IDs the operator configured by hand stay.
+        const matches = ids.filter((id) => registered.has(id) && !live.has(id)
+          && !(live.size && id.startsWith("openrouter/") && group !== "Configured custom / local"));
         if (matches.length) groups[group] = matches;
         else delete groups[group];
       }
+      if (live.size) groups["OpenRouter"] = openRouter.ids;
+      const notice = openRouter.failed ? "OpenRouter listing unavailable, showing built-in routes" : "";
       const configured = Object.values(groups).flat();
       if (ctx.openPicker) {
         ctx.openPicker({
-          title: `Registered LiteLLM routes · provider entitlement unverified (current: ${current || "default"})`,
+          title: `Registered LiteLLM routes · provider entitlement unverified (current: ${current || "default"})${notice && ` · ${notice}`}`,
           options: [
             { label: "Default credential chain", value: "clear" },
             ...configured.map((id) => ({ label: id, value: id })),
@@ -251,6 +293,7 @@ const model: Command = {
       );
       lines.push("");
       lines.push("Registered LiteLLM routes (provider entitlement is not verified):");
+      if (notice) lines.push(`  ${notice}.`);
       const listed = new Set<string>();
       for (const [group, ids] of Object.entries(groups)) {
         const fresh = ids.filter((id) => !listed.has(id));
@@ -279,8 +322,9 @@ const model: Command = {
 
     const env = modelEnvironment();
     const available = Object.values(configuredModelGroups(SUPPORTED_MODELS, env)).flat();
-    if (!available.includes(arg)) {
-      ctx.addSystemEvent(`Model '${arg}' has no configured route for this installation. Use /model to list registered routes.`);
+    const noRoute = `Model '${arg}' has no configured route for this installation. Use /model to list registered routes.`;
+    if (!available.includes(arg) && !arg.startsWith("openrouter/")) {
+      ctx.addSystemEvent(noRoute);
       return;
     }
     let registered: Set<string>;
@@ -289,8 +333,13 @@ const model: Command = {
       if (epoch === commandEpoch) ctx.addSystemEvent(`Unable to check registered LiteLLM routes: ${lookupError(error)}. Current model is unchanged.`);
       return;
     }
+    const live = arg.startsWith("openrouter/") && (await openRouterModels(env, registered)).ids.includes(arg);
     if (epoch !== commandEpoch) return;
-    if (!registered.has(arg)) {
+    if (!live && !available.includes(arg)) {
+      ctx.addSystemEvent(noRoute);
+      return;
+    }
+    if (!live && !registered.has(arg)) {
       ctx.addSystemEvent(`Model '${arg}' is not registered on the LiteLLM proxy. Use /model to list registered routes. Current model is unchanged.`);
       return;
     }

@@ -174,3 +174,32 @@ it("does not apply a slower selection over a newer one", async () => {
   await first;
   expect(getModelOverride()).toBe("auth/gpt-6.1-sol");
 });
+
+function stubOpenRouter(listing: Response): void {
+  vi.stubEnv("DECEPTICON_COMPOSE_ENV_FILE", "/nonexistent/decepticon-test.env");
+  vi.stubEnv("OPENROUTER_API_KEY", `sk-or-${"a".repeat(40)}`);
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => url.startsWith("https://openrouter.ai/")
+    ? listing.clone()
+    : inventory("openrouter/*", "openrouter/anthropic/claude-opus-4-7")));
+}
+
+it("lists OpenRouter's live tool-capable text models instead of the built-in entries", async () => {
+  const entry = (id: string, output = ["text"], params = ["tools"]) =>
+    ({ id, architecture: { output_modalities: output }, supported_parameters: params });
+  stubOpenRouter(new Response(JSON.stringify({ data: [
+    entry("vendor/new-model"), entry("vendor/new-model:batch"),
+    entry("vendor/painter", ["image", "text"]), entry("vendor/no-tools", ["text"], []),
+  ] })));
+  const choices = (await run("")).picker?.options.map((option) => option.value);
+  expect(choices).toEqual(["clear", "openrouter/vendor/new-model"]);
+  expect(model.complete?.("openrouter/vendor/")).toEqual(["openrouter/vendor/new-model"]);
+  expect((await run("openrouter/vendor/new-model")).events.at(-1)).toContain("Model override set");
+  expect((await run("openrouter/vendor/missing")).events.at(-1)).toContain("no configured route");
+});
+
+it("falls back to the built-in OpenRouter routes when the listing fails", async () => {
+  stubOpenRouter(new Response("down", { status: 503 }));
+  const picker = (await run("")).picker;
+  expect(picker?.options.map((option) => option.value)).toContain("openrouter/anthropic/claude-opus-4-7");
+  expect(picker?.title).toContain("OpenRouter listing unavailable");
+});
